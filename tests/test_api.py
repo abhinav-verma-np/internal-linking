@@ -1,0 +1,150 @@
+"""
+Integration tests for the beam analysis API.
+
+Uses FastAPI's TestClient to send real requests through the ASGI app
+and checks both HTTP status AND the actual numerical results in the
+JSON body. Expected numbers reuse the same benchmark cases already
+independently verified in Phase 1 (reactions) and Phase 2 (shear/
+moment) -- these tests exist to confirm the API correctly wires the
+engine to HTTP/JSON, not to re-derive the underlying engineering math
+a third time.
+"""
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+client = TestClient(app)
+
+TOLERANCE = 1e-6
+
+
+def _simply_supported(length: float) -> list[dict]:
+    return [
+        {"support_type": "pin", "position": 0.0},
+        {"support_type": "roller", "position": length},
+    ]
+
+
+def test_health_endpoint():
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_central_point_load_beam():
+    """L=6, P=20 at x=3. RA=RB=10, max moment=30 at x=3, shear jump +-10."""
+    payload = {
+        "beam": {"length": 6.0},
+        "supports": _simply_supported(6.0),
+        "point_loads": [{"magnitude": 20.0, "position": 3.0}],
+        "udls": [],
+    }
+    response = client.post("/analyze", json=payload)
+    assert response.status_code == 200
+    data = response.json()
+
+    reactions = {r["position"]: r["magnitude"] for r in data["reactions"]}
+    assert abs(reactions[0.0] - 10.0) < TOLERANCE
+    assert abs(reactions[6.0] - 10.0) < TOLERANCE
+
+    assert abs(data["max_moment"]["moment"] - 30.0) < TOLERANCE
+    assert abs(data["max_moment"]["x"] - 3.0) < TOLERANCE
+
+    shear_at_3 = sorted(p["shear"] for p in data["shear_diagram"] if abs(p["x"] - 3.0) < TOLERANCE)
+    assert len(shear_at_3) == 2
+    assert abs(shear_at_3[0] - (-10.0)) < TOLERANCE
+    assert abs(shear_at_3[1] - 10.0) < TOLERANCE
+
+
+def test_full_span_udl_beam():
+    """L=6, UDL=10 kN/m full span. RA=RB=30, max moment=45 at x=3."""
+    payload = {
+        "beam": {"length": 6.0},
+        "supports": _simply_supported(6.0),
+        "point_loads": [],
+        "udls": [{"magnitude": 10.0, "start": 0.0, "end": 6.0}],
+    }
+    response = client.post("/analyze", json=payload)
+    assert response.status_code == 200
+    data = response.json()
+
+    reactions = {r["position"]: r["magnitude"] for r in data["reactions"]}
+    assert abs(reactions[0.0] - 30.0) < TOLERANCE
+    assert abs(reactions[6.0] - 30.0) < TOLERANCE
+    # max_moment comes from the default 100-point evenly-spaced sampling,
+    # which does not land exactly on x=3.0 -- the analytical peak (45.0,
+    # already confirmed exactly via moment_at() in Phase 2's own tests)
+    # is only approximated here. Worst-case sampling error for this
+    # quadratic curve is ~5*(spacing/2)^2 ~= 0.0046 for num_points=100
+    # over length=6, so 0.01 comfortably covers legitimate discretization.
+    assert abs(data["max_moment"]["moment"] - 45.0) < 0.01
+    assert abs(data["max_moment"]["x"] - 3.0) < 6.0 / 99
+
+
+def test_combined_loading_beam():
+    """L=6, UDL=10 full span + P=12 at x=4.5. RA=33, RB=39 (Phase 1 audit value)."""
+    payload = {
+        "beam": {"length": 6.0},
+        "supports": _simply_supported(6.0),
+        "point_loads": [{"magnitude": 12.0, "position": 4.5}],
+        "udls": [{"magnitude": 10.0, "start": 0.0, "end": 6.0}],
+    }
+    response = client.post("/analyze", json=payload)
+    assert response.status_code == 200
+    data = response.json()
+
+    reactions = {r["position"]: r["magnitude"] for r in data["reactions"]}
+    assert abs(reactions[0.0] - 33.0) < TOLERANCE
+    assert abs(reactions[6.0] - 39.0) < TOLERANCE
+
+
+def test_invalid_beam_length_returns_422():
+    payload = {
+        "beam": {"length": -1.0},
+        "supports": _simply_supported(6.0),
+        "point_loads": [],
+        "udls": [],
+    }
+    response = client.post("/analyze", json=payload)
+    assert response.status_code == 422
+
+
+def test_invalid_support_configuration_returns_422():
+    """Two PIN supports (no roller): valid JSON shape, invalid engineering config."""
+    payload = {
+        "beam": {"length": 6.0},
+        "supports": [
+            {"support_type": "pin", "position": 0.0},
+            {"support_type": "pin", "position": 6.0},
+        ],
+        "point_loads": [],
+        "udls": [],
+    }
+    response = client.post("/analyze", json=payload)
+    assert response.status_code == 422
+    assert "pin" in response.json()["detail"].lower()
+
+
+def test_response_structure():
+    payload = {
+        "beam": {"length": 6.0},
+        "supports": _simply_supported(6.0),
+        "point_loads": [{"magnitude": 20.0, "position": 3.0}],
+        "udls": [],
+    }
+    response = client.post("/analyze", json=payload)
+    data = response.json()
+
+    assert set(data.keys()) == {
+        "reactions",
+        "shear_diagram",
+        "moment_diagram",
+        "max_shear",
+        "max_moment",
+    }
+    assert isinstance(data["reactions"], list) and len(data["reactions"]) == 2
+    assert isinstance(data["shear_diagram"], list) and len(data["shear_diagram"]) > 0
+    assert isinstance(data["moment_diagram"], list) and len(data["moment_diagram"]) > 0
+    assert {"x", "shear"} == set(data["max_shear"].keys())
+    assert {"x", "moment"} == set(data["max_moment"].keys())

@@ -1,0 +1,362 @@
+"""
+Unit tests for support reaction calculations.
+
+TEST INDEPENDENCE AUDIT: the previous version of this file computed a
+couple of "expected" values using the exact same moment-about-support-A
+formula that calculate_reactions() uses internally. That made those
+specific assertions tautological -- a bug in that formula would corrupt
+both sides of the comparison identically, and the test would still
+pass. This revision replaces those with three genuinely independent
+verification strategies:
+
+1. SYMMETRY -- for a symmetric load, RA = RB = total_load / 2 by pure
+   physical reasoning, with no reference to any specific formula.
+2. LIMITING CASES -- a load applied directly over a support is carried
+   entirely by that support; an unloaded beam has zero reactions.
+   Both are obvious without doing any arithmetic at all.
+3. EQUILIBRIUM CLOSURE -- for any output (RA, RB), Sum(Fy) = 0 and
+   Sum(M) about the beam's MIDSPAN (deliberately NOT support A, which
+   is the pivot calculate_reactions() solves about internally) must
+   both hold. These are freshly re-derived from the raw loads in every
+   test via _assert_equilibrium() below -- it never calls
+   calculate_reactions() or reuses any of its internal values. With 2
+   unknowns (RA, RB) and these 2 independent linear equations, the
+   solution is mathematically unique -- so this pair of checks is a
+   complete verification, not just a spot check.
+
+For the two asymmetric worked examples, "expected" values are still
+hand-derived from equilibrium, but now via moments about support B,
+solving for RA first and RB second -- the reverse of what
+calculate_reactions() does internally (moments about A for RB, then
+Sum(Fy) for RA). That reversal means the test's derivation path shares
+no formula with the code path under test.
+
+Comparisons use a small numeric TOLERANCE because floating point
+arithmetic is not perfectly exact.
+"""
+
+import pytest
+from pydantic import ValidationError
+
+from app.calculations.reactions import Reaction, calculate_reactions
+from app.models.beam import Beam
+from app.models.loads import PointLoad, UDL
+from app.models.supports import Support, SupportType
+
+TOLERANCE = 1e-6
+
+
+def _pin_roller_supports(length: float) -> list[Support]:
+    """A PIN support at x=0 and a ROLLER support at x=length."""
+    return [
+        Support(support_type=SupportType.PIN, position=0),
+        Support(support_type=SupportType.ROLLER, position=length),
+    ]
+
+
+def _total_load(point_loads: list[PointLoad], udls: list[UDL]) -> float:
+    """
+    Independently re-derive the total downward load directly from raw
+    loads. Never calls calculate_reactions() or reuses any of its
+    internal values -- this exists only to check production output,
+    never to help produce it.
+    """
+    return sum(p.magnitude for p in point_loads) + sum(
+        u.magnitude * (u.end - u.start) for u in udls
+    )
+
+
+def _moment_about(pivot: float, point_loads: list[PointLoad], udls: list[UDL]) -> float:
+    """Independently re-derive the sum of moments of the raw applied loads about `pivot`."""
+    point_moment = sum(p.magnitude * (p.position - pivot) for p in point_loads)
+    udl_moment = sum(
+        u.magnitude * (u.end - u.start) * ((u.start + u.end) / 2 - pivot)
+        for u in udls
+    )
+    return point_moment + udl_moment
+
+
+def _assert_equilibrium(
+    beam: Beam,
+    point_loads: list[PointLoad],
+    udls: list[UDL],
+    reactions: list[Reaction],
+) -> None:
+    """
+    Independently verify a set of reactions satisfies BOTH equilibrium
+    equations for the given loads, using arithmetic that never touches
+    calculate_reactions() or any value it computed:
+
+        Sum(Fy) = 0     reactions must add up to the total load.
+        Sum(M)  = 0     about the beam's MIDSPAN -- deliberately not
+                        support A, the pivot calculate_reactions()
+                        solves about internally, so this cannot pass
+                        "by construction"; it only passes if the
+                        reactions are physically correct.
+    """
+    total_load = _total_load(point_loads, udls)
+    total_reaction = sum(r.magnitude for r in reactions)
+    assert abs(total_reaction - total_load) < TOLERANCE, (
+        f"Sum(Fy) != 0: reactions sum to {total_reaction}, loads sum to {total_load}"
+    )
+
+    pivot = beam.length / 2  # beam midspan; never a support location
+    reaction_moment = sum(r.magnitude * (r.position - pivot) for r in reactions)
+    load_moment = _moment_about(pivot, point_loads, udls)
+    assert abs(reaction_moment - load_moment) < TOLERANCE, (
+        f"Sum(M) about midspan != 0: reactions give {reaction_moment}, "
+        f"loads give {load_moment}"
+    )
+
+
+# ---------------------------------------------------------------------
+# Symmetry cases -- expected values need no formula, just symmetry.
+# ---------------------------------------------------------------------
+
+
+def test_symmetrical_udl_over_full_span():
+    """
+    L = 6 m, UDL = 10 kN/m over the whole beam (the Version 1 worked
+    example). By symmetry alone the 60 kN total load must split
+    evenly: RA = RB = 30 kN.
+    """
+    beam = Beam(length=6.0)
+    supports = _pin_roller_supports(beam.length)
+    udls = [UDL(magnitude=10.0, start=0.0, end=6.0)]
+
+    reaction_a, reaction_b = calculate_reactions(beam, supports, udls=udls)
+
+    assert abs(reaction_a.magnitude - 30.0) < TOLERANCE
+    assert abs(reaction_b.magnitude - 30.0) < TOLERANCE
+    _assert_equilibrium(beam, [], udls, [reaction_a, reaction_b])
+
+
+def test_central_point_load():
+    """
+    L = 6 m, P = 20 kN at midspan (x = 3 m). By symmetry the 20 kN
+    load splits evenly: RA = RB = 10 kN.
+    """
+    beam = Beam(length=6.0)
+    supports = _pin_roller_supports(beam.length)
+    point_loads = [PointLoad(magnitude=20.0, position=3.0)]
+
+    reaction_a, reaction_b = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    assert abs(reaction_a.magnitude - 10.0) < TOLERANCE
+    assert abs(reaction_b.magnitude - 10.0) < TOLERANCE
+    _assert_equilibrium(beam, point_loads, [], [reaction_a, reaction_b])
+
+
+# ---------------------------------------------------------------------
+# Limiting / simple cases -- expected values need no formula, just
+# direct physical reasoning about the extremes of the problem.
+# ---------------------------------------------------------------------
+
+
+def test_point_load_directly_over_support_a():
+    """
+    Limiting case: a load applied exactly at support A is carried
+    entirely by support A. RA = P, RB = 0 -- true by definition of a
+    support reaction, independent of any moment formula.
+    """
+    beam = Beam(length=6.0)
+    supports = _pin_roller_supports(beam.length)
+    point_loads = [PointLoad(magnitude=15.0, position=0.0)]
+
+    reaction_a, reaction_b = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    assert abs(reaction_a.magnitude - 15.0) < TOLERANCE
+    assert abs(reaction_b.magnitude - 0.0) < TOLERANCE
+    _assert_equilibrium(beam, point_loads, [], [reaction_a, reaction_b])
+
+
+def test_point_load_directly_over_support_b():
+    """Mirror of the above: a load exactly at B gives RA = 0, RB = P."""
+    beam = Beam(length=6.0)
+    supports = _pin_roller_supports(beam.length)
+    point_loads = [PointLoad(magnitude=15.0, position=6.0)]
+
+    reaction_a, reaction_b = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    assert abs(reaction_a.magnitude - 0.0) < TOLERANCE
+    assert abs(reaction_b.magnitude - 15.0) < TOLERANCE
+    _assert_equilibrium(beam, point_loads, [], [reaction_a, reaction_b])
+
+
+def test_no_loads_gives_zero_reactions():
+    """Limiting case: an unloaded beam has zero reactions everywhere."""
+    beam = Beam(length=6.0)
+    supports = _pin_roller_supports(beam.length)
+
+    reaction_a, reaction_b = calculate_reactions(beam, supports)
+
+    assert abs(reaction_a.magnitude - 0.0) < TOLERANCE
+    assert abs(reaction_b.magnitude - 0.0) < TOLERANCE
+    _assert_equilibrium(beam, [], [], [reaction_a, reaction_b])
+
+
+# ---------------------------------------------------------------------
+# Asymmetric cases -- hand-derived via moments about support B.
+# calculate_reactions() solves RB via moments about A, then RA via
+# Sum(Fy); these tests solve RA via moments about B FIRST, then RB via
+# Sum(Fy) -- the reverse order, sharing no formula with the code path
+# under test.
+# ---------------------------------------------------------------------
+
+
+def test_off_center_point_load_independently_verified():
+    """
+    L = 6 m, P = 20 kN at x = 2 m (off-center).
+
+    Sum(M)_B = 0: RA * 6 = 20 * (6 - 2) = 80  =>  RA = 80/6 kN
+    Sum(Fy)  = 0: RB = 20 - RA
+    """
+    beam = Beam(length=6.0)
+    supports = _pin_roller_supports(beam.length)
+    point_loads = [PointLoad(magnitude=20.0, position=2.0)]
+
+    reaction_a, reaction_b = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    expected_ra = 20.0 * (6.0 - 2.0) / 6.0
+    expected_rb = 20.0 - expected_ra
+
+    assert abs(reaction_a.magnitude - expected_ra) < TOLERANCE
+    assert abs(reaction_b.magnitude - expected_rb) < TOLERANCE
+    _assert_equilibrium(beam, point_loads, [], [reaction_a, reaction_b])
+
+
+def test_partial_udl_independently_verified():
+    """
+    L = 6 m, UDL = 8 kN/m from x = 2 m to x = 5 m (a *partial*-span
+    UDL -- no earlier test exercised the centroid formula for a UDL
+    that isn't symmetric about midspan; this closes that gap).
+
+    UDL length = 3 m, resultant = 24 kN at centroid x = 3.5 m.
+    Sum(M)_B = 0: RA * 6 = 24 * (6 - 3.5) = 60  =>  RA = 10 kN
+    Sum(Fy)  = 0: RB = 24 - 10 = 14 kN
+    """
+    beam = Beam(length=6.0)
+    supports = _pin_roller_supports(beam.length)
+    udls = [UDL(magnitude=8.0, start=2.0, end=5.0)]
+
+    reaction_a, reaction_b = calculate_reactions(beam, supports, udls=udls)
+
+    assert abs(reaction_a.magnitude - 10.0) < TOLERANCE
+    assert abs(reaction_b.magnitude - 14.0) < TOLERANCE
+    _assert_equilibrium(beam, [], udls, [reaction_a, reaction_b])
+
+
+def test_combined_point_load_and_udl_independently_verified():
+    """
+    L = 6 m, UDL = 10 kN/m over the full span + P = 12 kN at x = 4.5 m.
+
+    UDL resultant = 60 kN at centroid x = 3 m (distance from B = 3 m).
+    Point load distance from B = 6 - 4.5 = 1.5 m.
+    Sum(M)_B = 0: RA * 6 = 60*3 + 12*1.5 = 198  =>  RA = 33 kN
+    Sum(Fy)  = 0: RB = 72 - 33 = 39 kN
+    """
+    beam = Beam(length=6.0)
+    supports = _pin_roller_supports(beam.length)
+    udls = [UDL(magnitude=10.0, start=0.0, end=6.0)]
+    point_loads = [PointLoad(magnitude=12.0, position=4.5)]
+
+    reaction_a, reaction_b = calculate_reactions(
+        beam, supports, point_loads=point_loads, udls=udls
+    )
+
+    assert abs(reaction_a.magnitude - 33.0) < TOLERANCE
+    assert abs(reaction_b.magnitude - 39.0) < TOLERANCE
+    _assert_equilibrium(beam, point_loads, udls, [reaction_a, reaction_b])
+
+
+def test_reaction_order_matches_input_support_order():
+    """
+    The returned reactions must line up with the *order* supports were
+    given in, not with which one is physically on the left.
+    """
+    beam = Beam(length=6.0)
+    # Roller listed first, pin listed second -- deliberately reversed.
+    supports = [
+        Support(support_type=SupportType.ROLLER, position=6.0),
+        Support(support_type=SupportType.PIN, position=0.0),
+    ]
+    udls = [UDL(magnitude=10.0, start=0.0, end=6.0)]
+
+    reactions = calculate_reactions(beam, supports, udls=udls)
+
+    assert reactions[0].support_type == SupportType.ROLLER
+    assert reactions[0].position == 6.0
+    assert reactions[1].support_type == SupportType.PIN
+    assert reactions[1].position == 0.0
+    assert abs(reactions[0].magnitude - 30.0) < TOLERANCE
+    assert abs(reactions[1].magnitude - 30.0) < TOLERANCE
+    _assert_equilibrium(beam, [], udls, reactions)
+
+
+# ---------------------------------------------------------------------
+# Invalid input cases (unchanged -- these test exception types, not
+# formulas, so they're outside the scope of this independence audit)
+# ---------------------------------------------------------------------
+
+
+def test_beam_length_must_be_positive():
+    with pytest.raises(ValidationError):
+        Beam(length=0)
+
+    with pytest.raises(ValidationError):
+        Beam(length=-3)
+
+
+def test_point_load_magnitude_must_be_positive():
+    with pytest.raises(ValidationError):
+        PointLoad(magnitude=0, position=3.0)
+
+    with pytest.raises(ValidationError):
+        PointLoad(magnitude=-5, position=3.0)
+
+
+def test_udl_start_must_be_before_end():
+    with pytest.raises(ValidationError):
+        UDL(magnitude=10.0, start=4.0, end=2.0)
+
+    with pytest.raises(ValidationError):
+        UDL(magnitude=10.0, start=3.0, end=3.0)
+
+
+def test_calculate_reactions_requires_exactly_two_supports():
+    beam = Beam(length=6.0)
+    one_support = [Support(support_type=SupportType.PIN, position=0.0)]
+
+    with pytest.raises(ValueError):
+        calculate_reactions(beam, one_support)
+
+
+def test_calculate_reactions_requires_one_pin_and_one_roller():
+    beam = Beam(length=6.0)
+    two_pins = [
+        Support(support_type=SupportType.PIN, position=0.0),
+        Support(support_type=SupportType.PIN, position=6.0),
+    ]
+
+    with pytest.raises(ValueError):
+        calculate_reactions(beam, two_pins)
+
+
+def test_support_position_must_be_within_beam():
+    beam = Beam(length=6.0)
+    supports = [
+        Support(support_type=SupportType.PIN, position=0.0),
+        Support(support_type=SupportType.ROLLER, position=9.0),  # beyond L=6
+    ]
+
+    with pytest.raises(ValueError):
+        calculate_reactions(beam, supports)
+
+
+def test_point_load_position_must_be_within_beam():
+    beam = Beam(length=6.0)
+    supports = _pin_roller_supports(beam.length)
+    point_loads = [PointLoad(magnitude=10.0, position=8.0)]  # beyond L=6
+
+    with pytest.raises(ValueError):
+        calculate_reactions(beam, supports, point_loads=point_loads)
