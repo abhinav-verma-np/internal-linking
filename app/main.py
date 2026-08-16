@@ -11,6 +11,7 @@ Run with:  uvicorn app.main:app --reload   (from the backend/ directory)
 
 import os
 import time
+import logging
 from collections import defaultdict, deque
 
 from fastapi import FastAPI, Request
@@ -18,6 +19,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.routes import analysis, health
+
+# Set up logging for error tracking
+logger = logging.getLogger(__name__)
 
 
 class InMemoryRateLimiter:
@@ -81,6 +85,29 @@ async def rate_limit_middleware(request: Request, call_next):
             content={"detail": "Rate limit exceeded. Try again later."},
         )
     return await call_next(request)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """
+    Catch-all exception handler for unexpected errors.
+    
+    Logs the full exception for debugging but returns a generic error
+    message to the client without exposing stack traces or implementation
+    details. The current error handling in routes/analysis.py already
+    catches ValueError and converts it to 422 (validation error), so this
+    handler should only catch truly unexpected errors.
+    """
+    logger.exception(
+        f"Unexpected error in {request.method} {request.url.path}: {exc}",
+        exc_info=exc,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "An internal server error occurred. Please try again later."
+        },
+    )
 
 
 app.include_router(health.router)

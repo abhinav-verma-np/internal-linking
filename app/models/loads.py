@@ -14,7 +14,8 @@ are calculated as positive-upward -- the direction they must act in
 to hold a downward-loaded beam up.
 """
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+import math
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class PointLoad(BaseModel):
@@ -23,24 +24,40 @@ class PointLoad(BaseModel):
 
     Attributes:
         magnitude: Size of the force, in kilonewtons (kN).
-            Must be > 0.
+            Must be > 0 and finite.
         position: Distance from the beam's left end (x = 0) to where
-            the load is applied, in meters (m). Must be >= 0.
+            the load is applied, in meters (m). Must be >= 0 and finite.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     magnitude: float = Field(
         gt=0,
-        description="Magnitude of the downward point load, in kilonewtons (kN).",
+        description="Magnitude of the downward point load, in kilonewtons (kN). Must be finite.",
     )
     position: float = Field(
         ge=0,
         description=(
             "Distance from the left end of the beam (x=0) to the load, "
-            "in meters (m)."
+            "in meters (m). Must be finite."
         ),
     )
+
+    @field_validator("magnitude")
+    @classmethod
+    def _check_magnitude_finite(cls, v: float) -> float:
+        """Ensure magnitude is finite (not infinity)."""
+        if math.isinf(v):
+            raise ValueError("Point load magnitude must be finite (not infinity).")
+        return v
+
+    @field_validator("position")
+    @classmethod
+    def _check_position_finite(cls, v: float) -> float:
+        """Ensure position is finite (not infinity)."""
+        if math.isinf(v):
+            raise ValueError("Point load position must be finite (not infinity).")
+        return v
 
 
 class UDL(BaseModel):
@@ -50,33 +67,57 @@ class UDL(BaseModel):
 
     Attributes:
         magnitude: Intensity of the load, in kilonewtons per meter
-            (kN/m). Must be > 0.
+            (kN/m). Must be > 0 and finite.
         start: Distance from the beam's left end (x = 0) to where the
-            UDL begins, in meters (m). Must be >= 0.
+            UDL begins, in meters (m). Must be >= 0 and finite.
         end: Distance from the beam's left end (x = 0) to where the
-            UDL ends, in meters (m). Must be greater than `start`.
+            UDL ends, in meters (m). Must be > start and finite.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     magnitude: float = Field(
         gt=0,
-        description="Intensity of the distributed load, in kilonewtons per meter (kN/m).",
+        description="Intensity of the distributed load, in kilonewtons per meter (kN/m). Must be finite.",
     )
     start: float = Field(
         ge=0,
         description=(
             "Distance from the left end of the beam (x=0) to the start "
-            "of the UDL, in meters (m)."
+            "of the UDL, in meters (m). Must be finite."
         ),
     )
     end: float = Field(
         ge=0,
         description=(
             "Distance from the left end of the beam (x=0) to the end of "
-            "the UDL, in meters (m)."
+            "the UDL, in meters (m). Must be finite."
         ),
     )
+
+    @field_validator("magnitude")
+    @classmethod
+    def _check_magnitude_finite(cls, v: float) -> float:
+        """Ensure magnitude is finite (not infinity)."""
+        if math.isinf(v):
+            raise ValueError("UDL magnitude must be finite (not infinity).")
+        return v
+
+    @field_validator("start")
+    @classmethod
+    def _check_start_finite(cls, v: float) -> float:
+        """Ensure start is finite (not infinity)."""
+        if math.isinf(v):
+            raise ValueError("UDL start position must be finite (not infinity).")
+        return v
+
+    @field_validator("end")
+    @classmethod
+    def _check_end_finite(cls, v: float) -> float:
+        """Ensure end is finite (not infinity)."""
+        if math.isinf(v):
+            raise ValueError("UDL end position must be finite (not infinity).")
+        return v
 
     @model_validator(mode="after")
     def _check_start_before_end(self) -> "UDL":

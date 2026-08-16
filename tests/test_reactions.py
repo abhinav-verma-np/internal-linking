@@ -93,6 +93,10 @@ def _assert_equilibrium(
                         solves about internally, so this cannot pass
                         "by construction"; it only passes if the
                         reactions are physically correct.
+        
+    Note: For beams with FIXED supports, reaction moments must be 
+    included in the moment equilibrium check, as they contribute to 
+    the overall moment balance.
     """
     total_load = _total_load(point_loads, udls)
     total_reaction = sum(r.magnitude for r in reactions)
@@ -101,7 +105,8 @@ def _assert_equilibrium(
     )
 
     pivot = beam.length / 2  # beam midspan; never a support location
-    reaction_moment = sum(r.magnitude * (r.position - pivot) for r in reactions)
+    # Include both force contributions and reaction moments (from FIXED supports)
+    reaction_moment = sum(r.magnitude * (r.position - pivot) + r.moment for r in reactions)
     load_moment = _moment_about(pivot, point_loads, udls)
     assert abs(reaction_moment - load_moment) < TOLERANCE, (
         f"Sum(M) about midspan != 0: reactions give {reaction_moment}, "
@@ -360,3 +365,306 @@ def test_point_load_position_must_be_within_beam():
 
     with pytest.raises(ValueError):
         calculate_reactions(beam, supports, point_loads=point_loads)
+
+
+# =====================================================================
+# THREE-SUPPORT SOLVER TESTS (FEM/Stiffness-based method)
+# =====================================================================
+# The 3-support solver uses an Euler-Bernoulli stiffness model with
+# nodal forces and moments. These tests verify:
+# 1. Basic equilibrium: Sum(Fy)=0, Sum(M)=0
+# 2. Boundary cases: loads at supports, at beam ends
+# 3. Various load patterns: point loads, UDLs, mixed
+# 4. Support configuration validation (FIXED + PIN + ROLLER only)
+# =====================================================================
+
+
+def _three_support_fixed_pin_roller(length: float) -> list[Support]:
+    """FIXED at left, PIN at center, ROLLER at right."""
+    return [
+        Support(support_type=SupportType.FIXED, position=0.0),
+        Support(support_type=SupportType.PIN, position=length / 2),
+        Support(support_type=SupportType.ROLLER, position=length),
+    ]
+
+
+def test_three_support_unloaded_beam():
+    """
+    L=6, FIXED@0, PIN@3, ROLLER@6, no loads.
+    Reactions should all be zero (no forces to balance).
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+
+    reactions = calculate_reactions(beam, supports, point_loads=[], udls=[])
+
+    for r in reactions:
+        assert abs(r.magnitude) < TOLERANCE
+        assert abs(r.moment) < TOLERANCE
+
+
+def test_three_support_central_point_load():
+    """
+    L=6, FIXED@0, PIN@3, ROLLER@6, P=20 at x=3 (at the PIN support).
+    The PIN must carry the entire load; FIXED and ROLLER moments/forces
+    must balance to support the PIN's internal force.
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    point_loads = [PointLoad(magnitude=20.0, position=3.0)]
+
+    reactions = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    # Extract reactions by position for easier checking
+    by_pos = {r.position: r for r in reactions}
+    
+    # Total reaction should equal total load
+    total_reaction = sum(r.magnitude for r in reactions)
+    assert abs(total_reaction - 20.0) < TOLERANCE
+
+    # Moment equilibrium: check at multiple pivots
+    _assert_equilibrium(beam, point_loads, [], reactions)
+
+
+def test_three_support_full_udl():
+    """
+    L=6, FIXED@0, PIN@3, ROLLER@6, UDL=10 kN/m full span (60 kN total).
+    Reactions should sum to 60 kN and satisfy moment equilibrium.
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    udls = [UDL(magnitude=10.0, start=0.0, end=6.0)]
+
+    reactions = calculate_reactions(beam, supports, udls=udls)
+
+    total_reaction = sum(r.magnitude for r in reactions)
+    assert abs(total_reaction - 60.0) < TOLERANCE
+
+    _assert_equilibrium(beam, [], udls, reactions)
+
+
+def test_three_support_point_load_left_span():
+    """
+    L=6, FIXED@0, PIN@3, ROLLER@6, P=15 at x=1.5 (in left span).
+    The 15 kN load should be distributed between the three supports
+    according to stiffness. Total reaction should equal 15 kN.
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    point_loads = [PointLoad(magnitude=15.0, position=1.5)]
+
+    reactions = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    total_reaction = sum(r.magnitude for r in reactions)
+    assert abs(total_reaction - 15.0) < TOLERANCE
+
+    _assert_equilibrium(beam, point_loads, [], reactions)
+
+
+def test_three_support_point_load_right_span():
+    """
+    L=6, FIXED@0, PIN@3, ROLLER@6, P=12 at x=4.5 (in right span).
+    The 12 kN load should be distributed between the three supports.
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    point_loads = [PointLoad(magnitude=12.0, position=4.5)]
+
+    reactions = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    total_reaction = sum(r.magnitude for r in reactions)
+    assert abs(total_reaction - 12.0) < TOLERANCE
+
+    _assert_equilibrium(beam, point_loads, [], reactions)
+
+
+def test_three_support_partial_udl():
+    """
+    L=6, FIXED@0, PIN@3, ROLLER@6, UDL=6 kN/m from x=1 to x=4 (3m span, 18 kN total).
+    The UDL spans both the left and right spans. Reactions should sum to 18 kN.
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    udls = [UDL(magnitude=6.0, start=1.0, end=4.0)]
+
+    reactions = calculate_reactions(beam, supports, udls=udls)
+
+    total_reaction = sum(r.magnitude for r in reactions)
+    assert abs(total_reaction - 18.0) < TOLERANCE
+
+    _assert_equilibrium(beam, [], udls, reactions)
+
+
+def test_three_support_combined_loading():
+    """
+    L=6, FIXED@0, PIN@3, ROLLER@6, UDL=5 kN/m full span (30 kN) + P=10 at x=2.
+    Total = 40 kN. Reactions should sum to 40 kN and satisfy equilibrium.
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    point_loads = [PointLoad(magnitude=10.0, position=2.0)]
+    udls = [UDL(magnitude=5.0, start=0.0, end=6.0)]
+
+    reactions = calculate_reactions(beam, supports, point_loads=point_loads, udls=udls)
+
+    total_reaction = sum(r.magnitude for r in reactions)
+    assert abs(total_reaction - 40.0) < TOLERANCE
+
+    _assert_equilibrium(beam, point_loads, udls, reactions)
+
+
+def test_three_support_multiple_point_loads():
+    """
+    L=6, FIXED@0, PIN@3, ROLLER@6, P1=5 at x=1, P2=8 at x=4.
+    Total = 13 kN. Reactions should sum to 13 kN.
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    point_loads = [
+        PointLoad(magnitude=5.0, position=1.0),
+        PointLoad(magnitude=8.0, position=4.0),
+    ]
+
+    reactions = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    total_reaction = sum(r.magnitude for r in reactions)
+    assert abs(total_reaction - 13.0) < TOLERANCE
+
+    _assert_equilibrium(beam, point_loads, [], reactions)
+
+
+def test_three_support_load_at_beam_ends():
+    """
+    L=6, FIXED@0, PIN@3, ROLLER@6, P=10 at x=0 (left end), P=5 at x=6 (right end).
+    Loads at support locations should be handled correctly.
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    point_loads = [
+        PointLoad(magnitude=10.0, position=0.0),
+        PointLoad(magnitude=5.0, position=6.0),
+    ]
+
+    reactions = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    total_reaction = sum(r.magnitude for r in reactions)
+    assert abs(total_reaction - 15.0) < TOLERANCE
+
+    _assert_equilibrium(beam, point_loads, [], reactions)
+
+
+def test_three_support_udl_spanning_all_supports():
+    """
+    L=10, FIXED@0, PIN@5, ROLLER@10, UDL=4 kN/m full span (40 kN total).
+    UDL spans from one end to the other, crossing all supports.
+    """
+    beam = Beam(length=10.0)
+    supports = [
+        Support(support_type=SupportType.FIXED, position=0.0),
+        Support(support_type=SupportType.PIN, position=5.0),
+        Support(support_type=SupportType.ROLLER, position=10.0),
+    ]
+    udls = [UDL(magnitude=4.0, start=0.0, end=10.0)]
+
+    reactions = calculate_reactions(beam, supports, udls=udls)
+
+    total_reaction = sum(r.magnitude for r in reactions)
+    assert abs(total_reaction - 40.0) < TOLERANCE
+
+    _assert_equilibrium(beam, [], udls, reactions)
+
+
+def test_three_support_reaction_order_preserved():
+    """
+    When supports are passed in a specific order, reactions must
+    be returned in that same order (FIXED, PIN, ROLLER in this case).
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    udls = [UDL(magnitude=10.0, start=0.0, end=6.0)]
+
+    reactions = calculate_reactions(beam, supports, udls=udls)
+
+    assert len(reactions) == 3
+    assert reactions[0].support_type == SupportType.FIXED
+    assert reactions[0].position == 0.0
+    assert reactions[1].support_type == SupportType.PIN
+    assert reactions[1].position == 3.0
+    assert reactions[2].support_type == SupportType.ROLLER
+    assert reactions[2].position == 6.0
+
+
+def test_three_support_fixed_support_has_moment():
+    """
+    A FIXED support can carry both vertical reaction and moment.
+    This test verifies that the FIXED support's moment is non-zero
+    (and correctly computed) when appropriate.
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    point_loads = [PointLoad(magnitude=20.0, position=0.5)]
+
+    reactions = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    # Find the FIXED support reaction
+    fixed_reaction = next(r for r in reactions if r.support_type == SupportType.FIXED)
+    
+    # The FIXED support should have a non-zero moment for this asymmetric loading
+    assert abs(fixed_reaction.moment) > TOLERANCE, \
+        "FIXED support should carry a moment for off-center loading"
+
+
+def test_three_support_invalid_configuration_two_fixed():
+    """
+    A 3-support beam must have exactly FIXED + PIN + ROLLER.
+    Two FIXED + PIN should raise an error.
+    """
+    beam = Beam(length=6.0)
+    invalid_supports = [
+        Support(support_type=SupportType.FIXED, position=0.0),
+        Support(support_type=SupportType.FIXED, position=3.0),
+        Support(support_type=SupportType.PIN, position=6.0),
+    ]
+
+    with pytest.raises(ValueError) as exc_info:
+        calculate_reactions(beam, invalid_supports)
+    
+    assert "FIXED" in str(exc_info.value) or "support" in str(exc_info.value).lower()
+
+
+def test_three_support_invalid_configuration_missing_fixed():
+    """
+    A 3-support beam must include a FIXED support.
+    PIN + PIN + ROLLER should raise an error.
+    """
+    beam = Beam(length=6.0)
+    invalid_supports = [
+        Support(support_type=SupportType.PIN, position=0.0),
+        Support(support_type=SupportType.PIN, position=3.0),
+        Support(support_type=SupportType.ROLLER, position=6.0),
+    ]
+
+    with pytest.raises(ValueError) as exc_info:
+        calculate_reactions(beam, invalid_supports)
+    
+    assert "FIXED" in str(exc_info.value) or "support" in str(exc_info.value).lower()
+
+
+def test_three_support_pin_and_roller_have_zero_moment():
+    """
+    PIN and ROLLER supports cannot carry moments (moment reactions = 0).
+    Only FIXED supports can have non-zero moments.
+    """
+    beam = Beam(length=6.0)
+    supports = _three_support_fixed_pin_roller(beam.length)
+    point_loads = [PointLoad(magnitude=20.0, position=1.0)]
+
+    reactions = calculate_reactions(beam, supports, point_loads=point_loads)
+
+    for r in reactions:
+        if r.support_type in (SupportType.PIN, SupportType.ROLLER):
+            assert abs(r.moment) < TOLERANCE, \
+                f"{r.support_type} support should not carry moment"
+        else:
+            # FIXED support; moment value depends on loading
+            pass

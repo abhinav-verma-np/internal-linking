@@ -14,9 +14,10 @@ the pin support's horizontal reaction is always zero and is not
 modeled explicitly yet. Only vertical reactions are calculated.
 """
 
+import math
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class SupportType(str, Enum):
@@ -34,7 +35,7 @@ class Support(BaseModel):
     Attributes:
         support_type: Whether this is a PIN or ROLLER support.
         position: Distance from the beam's left end (x = 0) to this
-            support, in meters (m). Must be >= 0.
+            support, in meters (m). Must be >= 0 and finite.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -44,6 +45,14 @@ class Support(BaseModel):
         ge=0,
         description=(
             "Distance from the left end of the beam (x=0) to this "
-            "support, in meters (m)."
+            "support, in meters (m). Must be finite."
         ),
     )
+
+    @field_validator("position")
+    @classmethod
+    def _check_position_finite(cls, v: float) -> float:
+        """Ensure position is finite (not infinity)."""
+        if math.isinf(v):
+            raise ValueError("Support position must be finite (not infinity).")
+        return v
