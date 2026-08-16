@@ -10,11 +10,19 @@ engine to HTTP/JSON, not to re-derive the underlying engineering math
 a third time.
 """
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter():
+    app.state.rate_limiter.reset()
+    yield
+    app.state.rate_limiter.reset()
 
 TOLERANCE = 1e-6
 
@@ -30,6 +38,20 @@ def test_health_endpoint():
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_rate_limit_exceeded_returns_429():
+    app.state.rate_limiter.reset()
+
+    final_response = None
+    for _ in range(61):
+        final_response = client.get("/health")
+        if final_response.status_code == 429:
+            break
+
+    assert final_response is not None
+    assert final_response.status_code == 429
+    assert final_response.json()["detail"] == "Rate limit exceeded. Try again later."
 
 
 def test_central_point_load_beam():

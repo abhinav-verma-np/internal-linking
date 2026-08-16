@@ -10,11 +10,40 @@ Run with:  uvicorn app.main:app --reload   (from the backend/ directory)
 """
 
 import os
+import time
+from collections import defaultdict, deque
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.routes import analysis, health
+
+
+class InMemoryRateLimiter:
+    """Simple in-memory request limiter keyed by client IP."""
+
+    def __init__(self, max_requests: int = 60, window_seconds: int = 60):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._requests_by_ip = defaultdict(deque)
+
+    def allow(self, client_ip: str) -> bool:
+        now = time.monotonic()
+        bucket = self._requests_by_ip[client_ip]
+
+        while bucket and bucket[0] <= now - self.window_seconds:
+            bucket.popleft()
+
+        if len(bucket) >= self.max_requests:
+            return False
+
+        bucket.append(now)
+        return True
+
+    def reset(self):
+        self._requests_by_ip.clear()
+
 
 app = FastAPI(
     title="Structural Beam Analyzer API",
@@ -39,6 +68,20 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.state.rate_limiter = InMemoryRateLimiter(max_requests=60, window_seconds=60)
+
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next):
+    client_ip = request.client.host if request.client else "unknown"
+    if not app.state.rate_limiter.allow(client_ip):
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Rate limit exceeded. Try again later."},
+        )
+    return await call_next(request)
+
 
 app.include_router(health.router)
 app.include_router(analysis.router)
