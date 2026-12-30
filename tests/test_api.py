@@ -121,6 +121,111 @@ def test_combined_loading_beam():
     assert abs(reactions[6.0] - 39.0) < TOLERANCE
 
 
+def test_figure_12_applied_clockwise_moment_and_partial_udls():
+    """Figure 12: supports at both ends, two partial UDLs, and a clockwise couple."""
+    response = client.post(
+        "/analyze",
+        json={
+            "beam": {"length": 6.0},
+            "supports": _simply_supported(6.0),
+            "udls": [
+                {"magnitude": 20.0, "start": 0.0, "end": 2.0},
+                {"magnitude": 20.0, "start": 4.0, "end": 6.0},
+            ],
+            "point_moments": [{"magnitude": -24.0, "position": 3.0}],
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [r["magnitude"] for r in data["reactions"]] == pytest.approx([36.0, 44.0])
+    moment_at_couple = [p["moment"] for p in data["moment_diagram"] if p["x"] == 3.0]
+    assert moment_at_couple == pytest.approx([28.0, 52.0])
+    shear_at_couple = [p["shear"] for p in data["shear_diagram"] if p["x"] == 3.0]
+    assert shear_at_couple == pytest.approx([-4.0])
+    assert data["max_moment"]["moment"] == pytest.approx(52.0)
+    assert data["max_shear"]["shear"] == pytest.approx(-44.0)
+
+
+def test_figure_14_overhang_and_combined_loads():
+    """Figure 14: overhang, a resolved vertical point force, UDL, point load, and UVL."""
+    response = client.post(
+        "/analyze",
+        json={
+            "beam": {"length": 9.0},
+            "supports": [
+                {"support_type": "pin", "position": 1.0},
+                {"support_type": "roller", "position": 9.0},
+            ],
+            "point_loads": [
+                {"magnitude": 5.0, "position": 0.0},
+                {"magnitude": 12.0, "position": 5.0},
+            ],
+            "udls": [{"magnitude": 2.0, "start": 0.0, "end": 3.0}],
+            "uvls": [
+                {
+                    "start_intensity": 0.0,
+                    "end_intensity": 5.0,
+                    "start": 7.0,
+                    "end": 9.0,
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [r["magnitude"] for r in data["reactions"]] == pytest.approx(
+        [17.6666666667, 10.3333333333]
+    )
+    assert data["max_moment"]["x"] == pytest.approx(5.0)
+    assert data["max_moment"]["moment"] == pytest.approx(74.0 / 3.0)
+    assert abs(data["max_shear"]["shear"]) == pytest.approx(32.0 / 3.0)
+
+
+def test_figure_15_symmetric_triangular_uvl():
+    """Figure 15: symmetric tent-shaped load formed from two triangular UVLs."""
+    response = client.post(
+        "/analyze",
+        json={
+            "beam": {"length": 4.0},
+            "supports": _simply_supported(4.0),
+            "uvls": [
+                {"start_intensity": 0.0, "end_intensity": 2.0, "start": 0.0, "end": 2.0},
+                {"start_intensity": 2.0, "end_intensity": 0.0, "start": 2.0, "end": 4.0},
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [r["magnitude"] for r in data["reactions"]] == pytest.approx([2.0, 2.0])
+    assert data["max_moment"]["x"] == pytest.approx(2.0)
+    assert data["max_moment"]["moment"] == pytest.approx(8.0 / 3.0)
+
+
+def test_figure_16_symmetric_triangular_uvls_and_center_load():
+    """Figure 16: two mirrored triangular loads and a central point load."""
+    response = client.post(
+        "/analyze",
+        json={
+            "beam": {"length": 10.0},
+            "supports": _simply_supported(10.0),
+            "point_loads": [{"magnitude": 10.0, "position": 5.0}],
+            "uvls": [
+                {"start_intensity": 3.0, "end_intensity": 0.0, "start": 0.0, "end": 5.0},
+                {"start_intensity": 0.0, "end_intensity": 3.0, "start": 5.0, "end": 10.0},
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [r["magnitude"] for r in data["reactions"]] == pytest.approx([12.5, 12.5])
+    assert data["max_moment"]["x"] == pytest.approx(5.0)
+    assert data["max_moment"]["moment"] == pytest.approx(37.5)
+
+
 def test_invalid_beam_length_returns_422():
     payload = {
         "beam": {"length": -1.0},
@@ -146,6 +251,20 @@ def test_invalid_support_configuration_returns_422():
     response = client.post("/analyze", json=payload)
     assert response.status_code == 422
     assert "pin" in response.json()["detail"].lower()
+
+
+def test_point_moment_outside_beam_returns_422():
+    response = client.post(
+        "/analyze",
+        json={
+            "beam": {"length": 6.0},
+            "supports": _simply_supported(6.0),
+            "point_moments": [{"magnitude": 24.0, "position": 7.0}],
+        },
+    )
+
+    assert response.status_code == 422
+    assert "point moment position" in response.json()["detail"].lower()
 
 
 def test_response_structure():

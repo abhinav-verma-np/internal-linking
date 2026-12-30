@@ -9,14 +9,14 @@ equilibrium equations:
     Sum(Fy) = 0   The sum of all vertical forces on the beam is zero.
     Sum(M)  = 0   The sum of all moments about any point is zero.
 
-This module applies those two equations to any combination of point
-loads and uniformly distributed loads (UDLs).
+This module applies equilibrium to point loads, concentrated moments,
+UDLs, and linearly varying distributed loads (UVLs).
 """
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.beam import Beam
-from app.models.loads import PointLoad, UDL
+from app.models.loads import PointLoad, PointMoment, UDL, UVL
 from app.models.supports import Support, SupportType
 
 
@@ -51,6 +51,8 @@ def _validate_system(
     supports: list[Support],
     point_loads: list[PointLoad],
     udls: list[UDL],
+    uvls: list[UVL],
+    point_moments: list[PointMoment],
 ) -> None:
     """
     Check that a beam, its supports, and its loads together describe
@@ -109,6 +111,20 @@ def _validate_system(
                 f"got {udl.start} m to {udl.end} m."
             )
 
+    for uvl in uvls:
+        if uvl.start < 0 or uvl.end > beam.length:
+            raise ValueError(
+                f"UVL must lie within the beam (0 m to {beam.length} m); "
+                f"got {uvl.start} m to {uvl.end} m."
+            )
+
+    for moment in point_moments:
+        if not (0 <= moment.position <= beam.length):
+            raise ValueError(
+                "Point moment position must be between 0 m and "
+                f"{beam.length} m (got {moment.position} m)."
+            )
+
 
 def _solve_linear_system(matrix: list[list[float]], vector: list[float]) -> list[float]:
     """Solve a dense linear system using partial-pivot elimination."""
@@ -139,6 +155,8 @@ def _calculate_three_support_reactions(
     supports: list[Support],
     point_loads: list[PointLoad],
     udls: list[UDL],
+    uvls: list[UVL],
+    point_moments: list[PointMoment],
 ) -> list[Reaction]:
     """Use an Euler--Bernoulli stiffness model for fixed/pin/roller beams.
 
@@ -153,6 +171,9 @@ def _calculate_three_support_reactions(
         *(load.position for load in point_loads),
         *(udl.start for udl in udls),
         *(udl.end for udl in udls),
+        *(uvl.start for uvl in uvls),
+        *(uvl.end for uvl in uvls),
+        *(moment.position for moment in point_moments),
     })
     node_index = {position: index for index, position in enumerate(nodes)}
     dof_count = 2 * len(nodes)
@@ -172,19 +193,30 @@ def _calculate_three_support_reactions(
             for column in range(4):
                 stiffness[indices[row]][indices[column]] += local[row][column]
 
-        intensity = sum(udl.magnitude for udl in udls if udl.start <= left and right <= udl.end)
-        if intensity:
+        left_intensity = sum(
+            udl.magnitude for udl in udls if udl.start <= left and right <= udl.end
+        )
+        right_intensity = left_intensity
+        for uvl in uvls:
+            if uvl.start <= left and right <= uvl.end:
+                slope = (uvl.end_intensity - uvl.start_intensity) / uvl.length
+                left_intensity += uvl.start_intensity + slope * (left - uvl.start)
+                right_intensity += uvl.start_intensity + slope * (right - uvl.start)
+        if left_intensity or right_intensity:
             equivalent_loads = (
-                -intensity * span / 2,
-                -intensity * span**2 / 12,
-                -intensity * span / 2,
-                intensity * span**2 / 12,
+                -span * (7 * left_intensity + 3 * right_intensity) / 20,
+                -span**2 * (3 * left_intensity + 2 * right_intensity) / 60,
+                -span * (3 * left_intensity + 7 * right_intensity) / 20,
+                span**2 * (2 * left_intensity + 3 * right_intensity) / 60,
             )
             for index, value in zip(indices, equivalent_loads):
                 loads[index] += value
 
     for load in point_loads:
         loads[2 * node_index[load.position]] -= load.magnitude
+
+    for moment in point_moments:
+        loads[2 * node_index[moment.position] + 1] += moment.magnitude
 
     constrained = {2 * node_index[support.position] for support in supports}
     constrained.update(
@@ -222,24 +254,27 @@ def calculate_reactions(
     supports: list[Support],
     point_loads: list[PointLoad] | None = None,
     udls: list[UDL] | None = None,
+    uvls: list[UVL] | None = None,
+    point_moments: list[PointMoment] | None = None,
 ) -> list[Reaction]:
     """
-    Calculate the vertical support reactions for a simply supported
-    beam under any combination of point loads and UDLs.
+    Calculate support reactions for a beam under point loads, point
+    moments, uniformly distributed loads, and linearly varying loads.
 
     Method:
-        1. Sum(M) = 0 about the first support: taking moments about
-           that support makes its own reaction disappear from the
-           equation (its moment arm about itself is zero), leaving one
-           equation in one unknown -- the second support's reaction.
-        2. Sum(Fy) = 0: once the second reaction is known, the first
-           is whatever is left over so the vertical forces balance.
+        Two-support beams use static force and moment equilibrium.
+        Three-support beams use the Euler-Bernoulli stiffness solution
+        because the reactions are statically indeterminate.
 
     Args:
         beam: The beam being analyzed.
-        supports: Exactly two supports (one PIN, one ROLLER).
+        supports: Two supports (one PIN, one ROLLER), or the supported
+            three-support FIXED/PIN/ROLLER arrangement.
         point_loads: Point loads on the beam. Defaults to none.
         udls: Uniformly distributed loads on the beam. Defaults to none.
+        uvls: Linearly varying distributed loads on the beam. Defaults to none.
+        point_moments: Applied couples in kNm; positive is counterclockwise.
+            Defaults to none.
 
     Returns:
         A list of two Reaction objects, in the same order as
@@ -252,12 +287,14 @@ def calculate_reactions(
     """
     point_loads = point_loads or []
     udls = udls or []
+    uvls = uvls or []
+    point_moments = point_moments or []
 
-    _validate_system(beam, supports, point_loads, udls)
+    _validate_system(beam, supports, point_loads, udls, uvls, point_moments)
 
     if len(supports) == 3:
         return _calculate_three_support_reactions(
-            beam, supports, point_loads, udls
+            beam, supports, point_loads, udls, uvls, point_moments
         )
 
     support_a, support_b = supports
@@ -266,13 +303,16 @@ def calculate_reactions(
     # Sum(Fy) = 0 source: total downward force every load applies.
     total_load = sum(load.magnitude for load in point_loads) + sum(
         udl.resultant_magnitude for udl in udls
-    )
+    ) + sum(uvl.resultant_magnitude for uvl in uvls)
 
     # Sum(M) = 0 about support A: sum of (load magnitude x distance
     # from A) for every load, point or distributed.
     moment_about_a = sum(
         load.magnitude * (load.position - xa) for load in point_loads
-    ) + sum(udl.resultant_magnitude * (udl.centroid_position - xa) for udl in udls)
+    ) + sum(udl.resultant_magnitude * (udl.centroid_position - xa) for udl in udls) + sum(
+        uvl.resultant_magnitude * (uvl.centroid_position - xa) for uvl in uvls
+    )
+    moment_about_a -= sum(moment.magnitude for moment in point_moments)
 
     # Solve Sum(M)_A = 0 for the reaction at B:
     #   R_b * (xb - xa) = moment_about_a

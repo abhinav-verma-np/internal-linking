@@ -1,11 +1,12 @@
 """
 Load data models.
 
-Version 1 supports two load types:
+Version 1 supports three load types:
 
 - PointLoad: a single concentrated force applied at one location.
 - UDL (Uniformly Distributed Load): a constant-intensity load spread
   over a portion (or all) of the beam.
+- UVL: a linearly varying intensity over a portion of the beam.
 
 Sign convention: in Version 1 every load magnitude is positive and
 represents a downward-acting force (the standard "gravity load" case:
@@ -16,6 +17,53 @@ to hold a downward-loaded beam up.
 
 import math
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class UVL(BaseModel):
+    """A linearly varying downward load over a segment of the beam."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_intensity: float = Field(
+        ge=0,
+        description="Load intensity at start, in kN/m. Must be finite.",
+    )
+    end_intensity: float = Field(
+        ge=0,
+        description="Load intensity at end, in kN/m. Must be finite.",
+    )
+    start: float = Field(ge=0, description="Start position in meters (m).")
+    end: float = Field(gt=0, description="End position in meters (m).")
+
+    @field_validator("start_intensity", "end_intensity", "start", "end")
+    @classmethod
+    def _check_finite(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("UVL values must be finite.")
+        return value
+
+    @model_validator(mode="after")
+    def _check_geometry_and_intensity(self) -> "UVL":
+        if self.start >= self.end:
+            raise ValueError("UVL start position must be less than its end position.")
+        if self.start_intensity == 0 and self.end_intensity == 0:
+            raise ValueError("At least one UVL end intensity must be greater than zero.")
+        return self
+
+    @property
+    def length(self) -> float:
+        return self.end - self.start
+
+    @property
+    def resultant_magnitude(self) -> float:
+        return self.length * (self.start_intensity + self.end_intensity) / 2
+
+    @property
+    def centroid_position(self) -> float:
+        """Position of the load resultant, obtained from its first moment."""
+        return self.start + self.length * (
+            self.start_intensity + 2 * self.end_intensity
+        ) / (3 * (self.start_intensity + self.end_intensity))
 
 
 class PointLoad(BaseModel):
@@ -58,6 +106,27 @@ class PointLoad(BaseModel):
         if math.isinf(v):
             raise ValueError("Point load position must be finite (not infinity).")
         return v
+
+
+class PointMoment(BaseModel):
+    """A concentrated applied moment; positive is counterclockwise."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    magnitude: float = Field(
+        description="Applied moment in kNm. Positive = counterclockwise.",
+    )
+    position: float = Field(
+        ge=0,
+        description="Distance from the left end of the beam, in meters (m).",
+    )
+
+    @field_validator("magnitude", "position")
+    @classmethod
+    def _check_finite(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("Point moment values must be finite.")
+        return value
 
 
 class UDL(BaseModel):

@@ -30,13 +30,28 @@ def analyze_beam(request: BeamAnalysisRequest) -> BeamAnalysisResponse:
     """
     try:
         reactions = calculate_reactions(
-            request.beam, request.supports, request.point_loads, request.udls
+            request.beam,
+            request.supports,
+            request.point_loads,
+            request.udls,
+            request.uvls,
+            request.point_moments,
         )
         shear_points = shear_diagram(
-            request.beam, reactions, request.point_loads, request.udls
+            request.beam,
+            reactions,
+            request.point_loads,
+            request.udls,
+            uvls=request.uvls,
+            point_moments=request.point_moments,
         )
         moment_points = moment_diagram(
-            request.beam, reactions, request.point_loads, request.udls
+            request.beam,
+            reactions,
+            request.point_loads,
+            request.udls,
+            uvls=request.uvls,
+            point_moments=request.point_moments,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -40,7 +40,7 @@ from pydantic import ValidationError
 
 from app.calculations.reactions import Reaction, calculate_reactions
 from app.models.beam import Beam
-from app.models.loads import PointLoad, UDL
+from app.models.loads import PointLoad, PointMoment, UDL
 from app.models.supports import Support, SupportType
 
 TOLERANCE = 1e-6
@@ -150,6 +150,24 @@ def test_central_point_load():
     assert abs(reaction_a.magnitude - 10.0) < TOLERANCE
     assert abs(reaction_b.magnitude - 10.0) < TOLERANCE
     _assert_equilibrium(beam, point_loads, [], [reaction_a, reaction_b])
+
+
+def test_point_moment_is_included_in_three_support_stiffness_solution():
+    beam = Beam(length=6.0)
+    supports = [
+        Support(support_type=SupportType.FIXED, position=0.0),
+        Support(support_type=SupportType.PIN, position=3.0),
+        Support(support_type=SupportType.ROLLER, position=6.0),
+    ]
+    applied_moments = [PointMoment(magnitude=12.0, position=3.0)]
+
+    reactions = calculate_reactions(beam, supports, point_moments=applied_moments)
+
+    assert abs(sum(reaction.magnitude for reaction in reactions)) < TOLERANCE
+    assert sum(
+        reaction.magnitude * reaction.position + reaction.moment
+        for reaction in reactions
+    ) == pytest.approx(-12.0, abs=TOLERANCE)
 
 
 # ---------------------------------------------------------------------
