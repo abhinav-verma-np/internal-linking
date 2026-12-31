@@ -9,7 +9,7 @@ supported beam:
 - ROLLER: restrains vertical movement only (1 reaction component),
   and allows both rotation and horizontal sliding.
 
-Version 1 only deals with vertical loads (point loads and UDLs), so
+Version 1 only deals with vertical loads (point loads and distributed loads), so
 the pin support's horizontal reaction is always zero and is not
 modeled explicitly yet. Only vertical reactions are calculated.
 """
